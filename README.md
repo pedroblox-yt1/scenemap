@@ -1,5 +1,9 @@
 # Scenemap
 
+[![CI](https://github.com/Pedrinfnf/scenemap/actions/workflows/ci.yml/badge.svg)](https://github.com/Pedrinfnf/scenemap/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![MSRV: 1.80](https://img.shields.io/badge/MSRV-1.80-orange.svg)](Cargo.toml)
+
 Fast, deterministic, offline-first Rust CLI that indexes game projects into ultra-compact, AI-optimized architecture maps and catches broken references without launching the game engine.
 
 - **Built for AI coding agents**: Distills scenes, node hierarchies, signal wiring, autoloads, scripts, and resources into a single dense text or JSON graph—cutting context token overhead dramatically compared to feeding raw project files into an LLM.
@@ -166,6 +170,18 @@ When clean:
 ```text
 OK: 0 errors, 0 warnings (engine: godot4, complete: true)
 ```
+
+## Real-World Godot 4 Benchmarks
+
+Measured with `scenemap map <project> --stats` and `scenemap check <project>` against official projects from [`godotengine/godot-demo-projects`](https://github.com/godotengine/godot-demo-projects):
+
+| Demo Project | Indexed Files | Raw Est. Tokens (`~chars/4`) | Compact Map Est. Tokens | Reduction | Diagnostics |
+| --- | :---: | :---: | :---: | :---: | --- |
+| `2d/dodge_the_creeps` | 9 | ~4,358 | ~618 | **85.8%** | `0` errors, `0` warnings |
+| `3d/platformer` | 26 | ~49,116 | ~2,829 | **94.2%** | `0` errors, `0` warnings |
+| `2d/platformer` | 30 | ~39,160 | ~5,207 | **86.7%** | `0` errors, `1` warning (`OrphanedScript` on `res://level/level.gd`, verified unreferenced) |
+
+*Token counts are heuristic `~chars/4` estimates (`ceil(chars / 4)`) computed across successfully indexed project files (`project.godot`, `.tscn`, `.tres`, `.gd`) excluding ignored directories.*
 
 ## Parser Scope & v0.1.0 Limitations
 
