@@ -1,0 +1,24 @@
+[package]
+name = "scenemap"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Fast, deterministic, offline-first CLI that indexes game projects into AI-optimized dependency maps and detects broken references."
+license = "MIT"
+repository = "https://github.com/Pedrinfnf/scenemap"
+keywords = ["godot", "gamedev", "cli", "ai", "dependency-graph"]
+categories = ["command-line-utilities", "development-tools", "game-development"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
