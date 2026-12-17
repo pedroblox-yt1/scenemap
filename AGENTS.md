@@ -8,18 +8,23 @@ Engineering guidelines for AI coding agents contributing to `scenemap`.
 
 ```text
 .
-├── Cargo.toml                 # Package metadata, 6 pure-Rust deps, release profile
-├── Cargo.lock                 # Committed MSRV-1.80-compatible lockfile (version = 3)
-├── .github/workflows/ci.yml   # Cross-platform CI matrix + MSRV 1.80.0 gate
+├── Cargo.toml                      # Package metadata, 6 pure-Rust deps, release profile
+├── Cargo.lock                      # Committed MSRV-1.80-compatible lockfile (version = 3)
+├── install.sh                      # POSIX installer for Linux, macOS, and Android Termux
+├── install.ps1                     # Windows PowerShell installer with SHA-256 verification
+├── .github/workflows/
+│   ├── ci.yml                      # Cross-platform CI matrix + MSRV 1.80.0 gate
+│   └── release.yml                 # Tagged release builds (5 targets) + SHA256SUMS.txt + GitHub Release
 └── src/
-    ├── main.rs                # clap CLI (`map`, `check`), `run_cli` stdout/stderr wiring, ExitCode
-    ├── graph.rs               # Engine-agnostic ProjectGraph, Node/Edge/Diagnostic types, normalize(), check_exit_code()
-    ├── adapter.rs             # EngineAdapter trait and strict AdapterRegistry
+    ├── main.rs                     # clap CLI (`map`, `check`, `mcp`), `run_cli` stdout/stderr wiring, ExitCode
+    ├── mcp.rs                      # Universal stdio MCP server (JSON-RPC 2.0 NDJSON) + `--print-config` snippets
+    ├── graph.rs                    # Engine-agnostic ProjectGraph, Node/Edge/Diagnostic types, normalize(), check_exit_code()
+    ├── adapter.rs                  # EngineAdapter trait and strict AdapterRegistry
     ├── adapters/
-    │   ├── mod.rs             # Adapter module exports and default_registry()
-    │   └── godot.rs           # Godot 4 indexer (project.godot, .tscn, .tres, .gd, PathResolver, OrphanedScript)
-    ├── formatter.rs           # Deterministic compact/JSON map & diagnostics renderers + heuristic token stats
-    └── tests.rs               # Unit & integration test suite (loaded via `#[cfg(test)] mod tests;` in src/main.rs)
+    │   ├── mod.rs                  # Adapter module exports and default_registry()
+    │   └── godot.rs                # Godot 4 indexer (project.godot, .tscn, .tres, .gd, PathResolver, OrphanedScript)
+    ├── formatter.rs                # Deterministic compact/JSON map, inspect & diagnostics renderers + heuristic token stats
+    └── tests.rs                    # Unit & integration test suite (loaded via `#[cfg(test)] mod tests;` in src/main.rs)
 ```
 
 ## Dependency & MSRV 1.80 Policy
@@ -69,6 +74,9 @@ Every change and every new adapter must preserve these invariants:
 6. **CLI Stream & Exit-Code Separation**:
    - `scenemap map --stats` writes heuristic stats exclusively to `stderr` (never `stdout`, preserving valid JSON when combined with `--format json`).
    - `scenemap check` exits using `ProjectGraph::check_exit_code(strict)`: `0` on warnings without `--strict`, `1` on any error (or on any warning when `--strict` is set).
+7. **MCP `stdio` Protocol Invariant**:
+   - `scenemap mcp` MUST keep `stdout` strictly single-line JSON-RPC 2.0 NDJSON: always serialize responses with `serde_json::to_string` followed by `\n` and `flush()`—never pretty-print, never log or emit non-JSON-RPC output to `stdout`, and never send a response for notifications (messages without an `id`).
+   - Keep MCP zero-extra-dependency: implement protocol framing and tool dispatch purely with the existing crates (`std`, `anyhow`, `clap`, `serde`, `serde_json`), adding zero new dependencies to `Cargo.toml`.
 
 ## Adding v0.2.0+ Engine Adapters
 

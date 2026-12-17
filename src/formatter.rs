@@ -1,5 +1,5 @@
 use crate::graph::{Diagnostic, EdgeKind, Node, NodeKind, ProjectGraph, ProjectStats};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -407,6 +407,376 @@ pub fn format_diagnostics_json(graph: &ProjectGraph) -> Result<String> {
     };
 
     serde_json::to_string_pretty(&report).context("Failed to serialize diagnostics report as JSON")
+}
+
+/// Normalizes a user- or AI-provided inspect target into canonical Scenemap ID form.
+///
+/// - Trims surrounding whitespace.
+/// - Preserves `autoload::...` targets as-is.
+/// - Strips redundant leading `./` or `/` after `res://` (or when `res://` is omitted) and
+///   prefixes `res://`.
+pub fn normalize_inspect_target(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("autoload::") {
+        return trimmed.to_string();
+    }
+    let without_scheme = trimmed.strip_prefix("res://").unwrap_or(trimmed);
+    let mut rest = without_scheme;
+    loop {
+        if let Some(stripped) = rest.strip_prefix("./") {
+            rest = stripped;
+        } else if let Some(stripped) = rest.strip_prefix('/') {
+            rest = stripped;
+        } else {
+            break;
+        }
+    }
+    format!("res://{rest}")
+}
+
+/// Renders a deterministic, compact inspect report for a single target node in `graph`.
+pub fn format_inspect(graph: &ProjectGraph, raw_target: &str) -> Result<String> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "Inspect target cannot be empty. Provide a project path (e.g., 'res://scripts/player.gd' or 'scripts/player.gd') or autoload (e.g., 'autoload::GameManager')."
+        );
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        bail!("Invalid inspect target '{trimmed}': control characters are not allowed.");
+    }
+    if trimmed.contains('\\') {
+        bail!(
+            "Invalid inspect target '{trimmed}': backslashes ('\\') are not allowed; use forward slashes ('/')."
+        );
+    }
+
+    let normalized = normalize_inspect_target(trimmed);
+
+    if let Some(autoload_name) = normalized.strip_prefix("autoload::") {
+        if autoload_name.is_empty() {
+            bail!("Invalid inspect target '{trimmed}': autoload name cannot be empty.");
+        }
+    } else {
+        let path_body = normalized.strip_prefix("res://").unwrap_or(&normalized);
+        if path_body.is_empty() {
+            bail!("Invalid inspect target '{trimmed}': resource path cannot be empty.");
+        }
+        let has_parent_segment = path_body
+            .split("::")
+            .any(|part| part.split('/').any(|seg| seg == ".."));
+        if has_parent_segment {
+            bail!(
+                "Invalid inspect target '{trimmed}': parent directory traversal ('..') is not allowed."
+            );
+        }
+    }
+
+    let allow_scene_node = trimmed.contains("::") && !trimmed.starts_with("autoload::");
+    let mut resolved = find_inspect_node(graph, &normalized, allow_scene_node);
+
+    if resolved.is_none()
+        && !trimmed.contains('/')
+        && !trimmed.starts_with("res://")
+        && !trimmed.starts_with("autoload::")
+        && !trimmed.contains("::")
+    {
+        let autoload_id = format!("autoload::{trimmed}");
+        resolved = find_inspect_node(graph, &autoload_id, false);
+    }
+
+    let target_node = match resolved {
+        Some(node) => node,
+        None => {
+            let suggestions = suggest_inspect_targets(graph, trimmed, allow_scene_node);
+            if suggestions.is_empty() {
+                bail!(
+                    "Target '{trimmed}' (normalized: '{normalized}') not found in project graph."
+                );
+            }
+            bail!(
+                "Target '{trimmed}' (normalized: '{normalized}') not found in project graph. Did you mean: {}",
+                suggestions.join(", ")
+            );
+        }
+    };
+
+    let target_id = target_node.id.as_str();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# scenemap inspect | target: {} | kind: {} | engine: {} | complete: {}",
+        target_id, target_node.kind, graph.engine, graph.complete
+    );
+
+    if let Some(label) = target_node.label.as_deref().filter(|s| !s.is_empty()) {
+        let _ = writeln!(out, "label: {label}");
+    }
+    if !target_node.metadata.is_empty() {
+        out.push_str("meta: ");
+        for (idx, (k, v)) in target_node.metadata.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{k}={v}");
+        }
+        out.push('\n');
+    }
+
+    if target_node.kind == NodeKind::Scene {
+        let mut scene_nodes: BTreeMap<NodePathKey<'_>, SceneNodeEntry<'_>> = BTreeMap::new();
+        for node in &graph.nodes {
+            if node.kind == NodeKind::SceneNode {
+                if let Some(rel_path) = strip_scene_prefix(&node.id, target_id) {
+                    let entry = scene_nodes.entry(NodePathKey(rel_path)).or_insert_with(|| {
+                        SceneNodeEntry {
+                            full_id: node.id.as_str(),
+                            node_type: None,
+                        }
+                    });
+                    if entry.node_type.is_none() {
+                        entry.node_type = node
+                            .metadata
+                            .get("node_type")
+                            .map(String::as_str)
+                            .filter(|s| !s.is_empty());
+                    }
+                }
+            }
+        }
+
+        let mut node_scripts: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut node_instances: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut scene_signals: BTreeSet<SignalKey<'_>> = BTreeSet::new();
+
+        for edge in &graph.edges {
+            match edge.kind {
+                EdgeKind::ScriptAttachment => {
+                    if strip_scene_prefix(&edge.from, target_id).is_some() {
+                        node_scripts
+                            .entry(edge.from.as_str())
+                            .or_default()
+                            .insert(edge.to.as_str());
+                    }
+                }
+                EdgeKind::Instantiates => {
+                    if strip_scene_prefix(&edge.from, target_id).is_some() {
+                        node_instances
+                            .entry(edge.from.as_str())
+                            .or_default()
+                            .insert(edge.to.as_str());
+                    }
+                }
+                EdgeKind::SignalConnection => {
+                    if let Some(from_rel) = strip_scene_prefix(&edge.from, target_id) {
+                        let to_rel =
+                            strip_scene_prefix(&edge.to, target_id).unwrap_or(edge.to.as_str());
+                        scene_signals.insert(SignalKey {
+                            from_rel: NodePathKey(from_rel),
+                            to_rel: NodePathKey(to_rel),
+                            detail: edge.detail.as_deref().unwrap_or(""),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !scene_nodes.is_empty() {
+            out.push_str("\n## Scene Nodes\n");
+            for (rel_path, entry) in &scene_nodes {
+                let _ = write!(out, "- {}", rel_path.0);
+                if let Some(node_type) = entry.node_type {
+                    let _ = write!(out, " [{node_type}]");
+                }
+                if let Some(attached_scripts) =
+                    node_scripts.get(entry.full_id).filter(|s| !s.is_empty())
+                {
+                    let joined = join_set(attached_scripts);
+                    let _ = write!(out, " script={joined}");
+                }
+                if let Some(instances) = node_instances.get(entry.full_id).filter(|s| !s.is_empty())
+                {
+                    let joined = join_set(instances);
+                    let _ = write!(out, " inst={joined}");
+                }
+                out.push('\n');
+            }
+        }
+
+        if !scene_signals.is_empty() {
+            out.push_str("\n## Scene Signals\n");
+            for sig in &scene_signals {
+                match parse_signal_detail(sig.detail) {
+                    Some((signal_name, method_name)) => {
+                        let _ = writeln!(
+                            out,
+                            "- {} --[{signal_name} -> {method_name}]--> {}",
+                            sig.from_rel.0, sig.to_rel.0
+                        );
+                    }
+                    None => {
+                        let label = if sig.detail.is_empty() {
+                            "signal"
+                        } else {
+                            sig.detail
+                        };
+                        let _ =
+                            writeln!(out, "- {} --[{label}]--> {}", sig.from_rel.0, sig.to_rel.0);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut outgoing: BTreeSet<(EdgeKind, &str, &str, &str)> = BTreeSet::new();
+    let mut incoming: BTreeSet<(EdgeKind, &str, &str)> = BTreeSet::new();
+
+    for edge in &graph.edges {
+        let detail = edge.detail.as_deref().unwrap_or("");
+        let is_scene_child_edge = target_node.kind == NodeKind::Scene
+            && matches!(
+                edge.kind,
+                EdgeKind::ScriptAttachment | EdgeKind::Instantiates
+            )
+            && strip_scene_prefix(&edge.from, target_id).is_some();
+        if edge.from == target_id || is_scene_child_edge {
+            outgoing.insert((edge.kind, edge.from.as_str(), edge.to.as_str(), detail));
+        }
+
+        if edge.to == target_id {
+            incoming.insert((edge.kind, edge.from.as_str(), detail));
+        }
+    }
+
+    if !outgoing.is_empty() {
+        out.push_str("\n## Outgoing\n");
+        for (kind, from, to, detail) in &outgoing {
+            if *from == target_id {
+                let _ = write!(out, "- [{kind}] -> {to}");
+            } else {
+                let rel_from = strip_scene_prefix(from, target_id).unwrap_or(from);
+                let _ = write!(out, "- [{kind}] {rel_from} -> {to}");
+            }
+            if !detail.is_empty() {
+                let _ = write!(out, " ({detail})");
+            }
+            out.push('\n');
+        }
+    }
+
+    if !incoming.is_empty() {
+        out.push_str("\n## Incoming (Reverse Dependencies)\n");
+        for (kind, from, detail) in &incoming {
+            let _ = write!(out, "- [{kind}] {from}");
+            if !detail.is_empty() {
+                let _ = write!(out, " ({detail})");
+            }
+            out.push('\n');
+        }
+    }
+
+    let matching_diags: Vec<&Diagnostic> = sorted_diagnostics(graph)
+        .into_iter()
+        .filter(|d| d.file == target_id || d.message.contains(target_id))
+        .collect();
+    if !matching_diags.is_empty() {
+        out.push_str("\n## Diagnostics\n");
+        for diag in matching_diags {
+            out.push_str("- ");
+            format_diagnostic_line(&mut out, diag);
+            out.push('\n');
+        }
+    }
+
+    Ok(out)
+}
+
+fn find_inspect_node<'a>(
+    graph: &'a ProjectGraph,
+    candidate_id: &str,
+    allow_scene_node: bool,
+) -> Option<&'a Node> {
+    if let Some(node) = graph
+        .nodes
+        .iter()
+        .find(|n| n.id == candidate_id && n.kind != NodeKind::SceneNode)
+    {
+        return Some(node);
+    }
+    if allow_scene_node {
+        return graph
+            .nodes
+            .iter()
+            .find(|n| n.id == candidate_id && n.kind == NodeKind::SceneNode);
+    }
+    None
+}
+
+fn strip_scene_prefix<'a>(full_id: &'a str, scene_id: &str) -> Option<&'a str> {
+    full_id
+        .strip_prefix(scene_id)
+        .and_then(|rest| rest.strip_prefix("::"))
+}
+
+fn suggest_inspect_targets(
+    graph: &ProjectGraph,
+    raw_trimmed: &str,
+    include_scene_nodes: bool,
+) -> Vec<String> {
+    let query_clean = raw_trimmed
+        .strip_prefix("res://")
+        .or_else(|| raw_trimmed.strip_prefix("autoload::"))
+        .unwrap_or(raw_trimmed)
+        .trim_start_matches("./")
+        .trim_start_matches('/');
+    let query_lower = query_clean.to_ascii_lowercase();
+    let query_base = query_lower
+        .rsplit('/')
+        .next()
+        .unwrap_or(query_lower.as_str());
+
+    let mut ranked: BTreeMap<(u8, &str), ()> = BTreeMap::new();
+    for node in &graph.nodes {
+        if !include_scene_nodes && node.kind == NodeKind::SceneNode {
+            continue;
+        }
+        let id = node.id.as_str();
+        let id_lower = id.to_ascii_lowercase();
+        let id_clean = id_lower
+            .strip_prefix("res://")
+            .or_else(|| id_lower.strip_prefix("autoload::"))
+            .unwrap_or(id_lower.as_str());
+        let id_base = id_clean.rsplit('/').next().unwrap_or(id_clean);
+
+        let priority = if id_clean == query_lower || id_base == query_base {
+            Some(0)
+        } else if !query_base.is_empty()
+            && (id_base.contains(query_base) || query_base.contains(id_base))
+        {
+            Some(1)
+        } else if !query_lower.is_empty() && id_lower.contains(&query_lower) {
+            Some(2)
+        } else {
+            None
+        };
+
+        if let Some(p) = priority {
+            ranked.insert((p, id), ());
+        }
+    }
+
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut suggestions: Vec<String> = Vec::new();
+    for ((_, id), ()) in ranked {
+        if seen.insert(id) {
+            suggestions.push(id.to_string());
+            if suggestions.len() >= 5 {
+                break;
+            }
+        }
+    }
+    suggestions
 }
 
 #[derive(Serialize)]

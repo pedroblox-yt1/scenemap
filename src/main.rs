@@ -2,6 +2,7 @@ mod adapter;
 mod adapters;
 mod formatter;
 mod graph;
+mod mcp;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -54,6 +55,12 @@ pub(crate) enum Commands {
         /// Exit with status code 1 if any error or warning diagnostic is present.
         #[arg(long)]
         strict: bool,
+    },
+    /// Run the stdio Model Context Protocol (MCP) server or print client setup config.
+    Mcp {
+        /// Print copy-pasteable MCP configuration for a specific AI client instead of starting the server.
+        #[arg(long, value_enum)]
+        print_config: Option<mcp::McpClient>,
     },
 }
 
@@ -122,6 +129,17 @@ pub(crate) fn run_cli(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) 
             write_with_newline(stdout, &rendered)
                 .context("Failed to write diagnostics output to stdout")?;
             Ok(graph.check_exit_code(strict))
+        }
+        Commands::Mcp { print_config } => {
+            if let Some(client) = print_config {
+                let config = mcp::render_client_config(client);
+                write_with_newline(stdout, &config)
+                    .context("Failed to write MCP client configuration to stdout")?;
+            } else {
+                let stdin = io::stdin();
+                mcp::serve_stdio(stdin.lock(), stdout)?;
+            }
+            Ok(0)
         }
     }
 }

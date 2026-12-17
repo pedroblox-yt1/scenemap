@@ -3,11 +3,13 @@ use crate::adapters::default_registry;
 use crate::adapters::godot::{GodotAdapter, MAX_FILE_BYTES};
 use crate::formatter::{
     compute_token_estimate, estimate_tokens_from_chars, format_compact, format_diagnostics_json,
-    format_diagnostics_text, format_json, format_stats_summary,
+    format_diagnostics_text, format_inspect, format_json, format_stats_summary,
+    normalize_inspect_target,
 };
 use crate::graph::{
     Diagnostic, DiagnosticCode, EdgeKind, Node, NodeKind, ProjectGraph, ProjectStats, Severity,
 };
+use crate::mcp::serve_stdio;
 use crate::{run_cli, Cli};
 use anyhow::Result;
 use clap::Parser;
@@ -2146,4 +2148,505 @@ fn test_26_instanced_editable_children_and_inherited_scenes() {
         EdgeKind::SignalConnection,
         Some("signal=pressed;method=_on_splitscreen_pressed"),
     ));
+}
+
+fn run_mcp_session(input: &str) -> Vec<serde_json::Value> {
+    let mut out_buf: Vec<u8> = Vec::new();
+    serve_stdio(std::io::Cursor::new(input.as_bytes()), &mut out_buf)
+        .expect("MCP stdio session must succeed");
+    let raw = String::from_utf8(out_buf).expect("MCP output must be valid UTF-8");
+    raw.lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .unwrap_or_else(|e| panic!("MCP output line is not valid JSON: {e}\nline: {line}"))
+        })
+        .collect()
+}
+
+#[test]
+fn test_27_normalize_inspect_target_and_validation() {
+    assert_eq!(
+        normalize_inspect_target("res://scripts/player.gd"),
+        "res://scripts/player.gd"
+    );
+    assert_eq!(
+        normalize_inspect_target("  res://./scripts/player.gd  "),
+        "res://scripts/player.gd"
+    );
+    assert_eq!(
+        normalize_inspect_target("res:///scripts/player.gd"),
+        "res://scripts/player.gd"
+    );
+    assert_eq!(
+        normalize_inspect_target("player/player.gd"),
+        "res://player/player.gd"
+    );
+    assert_eq!(
+        normalize_inspect_target("./scripts/main.gd"),
+        "res://scripts/main.gd"
+    );
+    assert_eq!(
+        normalize_inspect_target("/scripts/main.gd"),
+        "res://scripts/main.gd"
+    );
+    assert_eq!(
+        normalize_inspect_target("autoload::GameManager"),
+        "autoload::GameManager"
+    );
+    assert_eq!(
+        normalize_inspect_target("  autoload::GameManager  "),
+        "autoload::GameManager"
+    );
+
+    let graph = ProjectGraph::new("godot4");
+    for bad in [
+        "",
+        "   ",
+        "res://",
+        "autoload::",
+        r"scripts\player.gd",
+        r"res://scripts\player.gd",
+        "../secret.gd",
+        "res://scripts/../secret.gd",
+        "scenes/a.tscn::Root/../Other",
+    ] {
+        assert!(
+            format_inspect(&graph, bad).is_err(),
+            "expected format_inspect to reject invalid target '{bad}'"
+        );
+    }
+}
+
+#[test]
+fn test_28_format_inspect_scene_script_autoload_and_suggestions() {
+    let dir = TempDir::new("format_inspect");
+    dir.write_project_godot(
+        r#"config_version=5
+
+[application]
+run/main_scene="res://scenes/level.tscn"
+
+[autoload]
+GameManager="*res://scripts/game_manager.gd"
+"#,
+    );
+    dir.write_file("scripts/game_manager.gd", "extends Node\n");
+    dir.write_file(
+        "scripts/player.gd",
+        r#"class_name PlayerActor
+extends CharacterBody2D
+
+signal health_changed
+
+const MISSING = preload("res://scenes/missing_fx.tscn")
+"#,
+    );
+    dir.write_file(
+        "scenes/player.tscn",
+        r#"[gd_scene load_steps=2 format=3]
+[ext_resource type="Script" path="res://scripts/player.gd" id="1_p"]
+[node name="Player" type="CharacterBody2D"]
+script = ExtResource("1_p")
+"#,
+    );
+    dir.write_file(
+        "scenes/level.tscn",
+        r#"[gd_scene load_steps=2 format=3]
+[ext_resource type="PackedScene" path="res://scenes/player.tscn" id="1_pl"]
+[node name="Level" type="Node2D"]
+[node name="Hero" parent="." instance=ExtResource("1_pl")]
+[node name="Goal" type="Area2D" parent="."]
+[connection signal="body_entered" from="Goal" to="." method="_on_goal_entered"]
+"#,
+    );
+
+    let graph = index_godot(dir.path());
+
+    // Inspect script via relative path without res://
+    let script_report = format_inspect(&graph, "scripts/player.gd").expect("inspect player.gd");
+    assert_no_host_path_leak(&script_report, &dir);
+    assert!(script_report.contains(
+        "# scenemap inspect | target: res://scripts/player.gd | kind: Script | engine: godot4 | complete: true"
+    ));
+    assert!(script_report.contains("class_name=PlayerActor"));
+    assert!(script_report.contains("extends=CharacterBody2D"));
+    assert!(script_report.contains("## Incoming (Reverse Dependencies)"));
+    assert!(script_report.contains("[ExtResource] res://scenes/player.tscn"));
+    assert!(script_report.contains("[ScriptAttachment] res://scenes/player.tscn::Player"));
+    assert!(script_report.contains("## Diagnostics"));
+    assert!(script_report.contains("BrokenReference"));
+
+    // Inspect scene: verifies Scene Nodes, Scene Signals, and Outgoing (including SceneNode Instantiates)
+    let scene_report = format_inspect(&graph, "res://scenes/level.tscn").expect("inspect level");
+    assert!(scene_report.contains("## Scene Nodes"));
+    assert!(scene_report.contains("- Level [Node2D]"));
+    assert!(scene_report.contains("- Level/Hero inst=res://scenes/player.tscn"));
+    assert!(scene_report.contains("## Scene Signals"));
+    assert!(scene_report.contains("- Level/Goal --[body_entered -> _on_goal_entered]--> Level"));
+    assert!(scene_report.contains("## Outgoing"));
+    assert!(scene_report.contains("[ExtResource] -> res://scenes/player.tscn"));
+    assert!(scene_report.contains("[Instantiates] Level/Hero -> res://scenes/player.tscn"));
+
+    // Inspect autoload by bare name fallback and explicit autoload:: prefix
+    let autoload_bare = format_inspect(&graph, "GameManager").expect("inspect bare autoload");
+    let autoload_explicit =
+        format_inspect(&graph, "autoload::GameManager").expect("inspect explicit autoload");
+    assert_eq!(autoload_bare, autoload_explicit);
+    assert!(autoload_bare.contains("target: autoload::GameManager | kind: Autoload"));
+    assert!(autoload_bare.contains("[AutoloadTarget] -> res://scripts/game_manager.gd"));
+
+    // Missing target returns deterministic suggestions and excludes SceneNodes without '::'
+    let err = format_inspect(&graph, "player").unwrap_err().to_string();
+    assert!(err.contains("Did you mean:"), "unexpected error: {err}");
+    assert!(
+        err.contains("res://scenes/player.tscn") && err.contains("res://scripts/player.gd"),
+        "expected player file suggestions in: {err}"
+    );
+    assert!(
+        !err.contains("::Player"),
+        "suggestions must exclude SceneNode when query has no '::': {err}"
+    );
+}
+
+#[test]
+fn test_29_mcp_initialize_negotiation_ping_and_tools_list() {
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":"list-1","method":"tools/list"}"#,
+        "\n",
+    );
+
+    let responses = run_mcp_session(input);
+    // Notification must produce ZERO responses -> exactly 4 responses for 4 requests.
+    assert_eq!(responses.len(), 4, "responses: {responses:?}");
+
+    // 1. Supported protocolVersion echoed
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "scenemap");
+    assert_eq!(
+        responses[0]["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(responses[0]["result"]["capabilities"]["tools"].is_object());
+    assert!(responses[0]["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("scenemap_inspect"));
+
+    // 2. Unsupported protocolVersion falls back to 2025-03-26
+    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(responses[1]["result"]["protocolVersion"], "2025-03-26");
+
+    // 3. ping with numeric id 0
+    assert_eq!(responses[2]["id"], 0);
+    assert_eq!(responses[2]["result"], serde_json::json!({}));
+
+    // 4. tools/list schema & readOnlyHint annotations
+    assert_eq!(responses[3]["id"], "list-1");
+    let tools = responses[3]["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    assert_eq!(
+        names,
+        vec!["scenemap_map", "scenemap_check", "scenemap_inspect"]
+    );
+
+    for tool in tools {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        assert_eq!(tool["annotations"]["idempotentHint"], true);
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
+        assert_eq!(tool["inputSchema"]["type"], "object");
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    }
+    assert_eq!(
+        tools[2]["inputSchema"]["required"],
+        serde_json::json!(["target"])
+    );
+}
+
+#[test]
+fn test_30_mcp_tools_call_map_and_check() {
+    let dir = TempDir::new("mcp_map_check");
+    dir.write_project_godot("config_version=5\n");
+    dir.write_file(
+        "scenes/main.tscn",
+        r#"[gd_scene load_steps=2 format=3]
+[ext_resource type="Script" path="res://scripts/missing.gd" id="1_bad"]
+[node name="Main" type="Node"]
+script = ExtResource("1_bad")
+"#,
+    );
+    let path_str = dir.path().to_string_lossy().to_string();
+
+    let reqs = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "scenemap_map",
+                "arguments": { "path": path_str, "format": "compact", "include_stats": true }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "scenemap_map",
+                "arguments": { "path": path_str, "format": "json" }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "scenemap_check",
+                "arguments": { "path": path_str, "format": "text" }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "scenemap_check",
+                "arguments": { "path": path_str, "format": "json" }
+            }
+        }),
+    ];
+    let input: String = reqs
+        .iter()
+        .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
+        .collect();
+
+    let responses = run_mcp_session(&input);
+    assert_eq!(responses.len(), 4);
+
+    // 1. compact + stats
+    assert_eq!(responses[0]["result"]["isError"], false);
+    let compact_text = responses[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_no_host_path_leak(compact_text, &dir);
+    assert!(compact_text.contains("# scenemap v"));
+    assert!(compact_text.contains("\n---\nRaw indexed files:"));
+
+    // 2. json map
+    assert_eq!(responses[1]["result"]["isError"], false);
+    let json_text = responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_no_host_path_leak(json_text, &dir);
+    let parsed_graph: serde_json::Value =
+        serde_json::from_str(json_text).expect("scenemap_map json must be valid JSON");
+    assert_eq!(parsed_graph["engine"], "godot4");
+    assert_eq!(parsed_graph["complete"], true);
+
+    // 3. check text
+    assert_eq!(responses[2]["result"]["isError"], false);
+    let check_text = responses[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_no_host_path_leak(check_text, &dir);
+    assert!(check_text.contains("BrokenReference"));
+    assert!(check_text.contains("res://scripts/missing.gd"));
+
+    // 4. check json
+    assert_eq!(responses[3]["result"]["isError"], false);
+    let check_json_text = responses[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_no_host_path_leak(check_json_text, &dir);
+    let parsed_diag: serde_json::Value =
+        serde_json::from_str(check_json_text).expect("scenemap_check json must be valid JSON");
+    assert_eq!(parsed_diag["errors"], 1);
+}
+
+#[test]
+fn test_31_mcp_tools_call_inspect_relative_path() {
+    let dir = TempDir::new("mcp_inspect_rel");
+    dir.write_project_godot("config_version=5\n");
+    dir.write_file("scripts/player.gd", "extends CharacterBody2D\n");
+    dir.write_file(
+        "scenes/player.tscn",
+        r#"[gd_scene load_steps=2 format=3]
+[ext_resource type="Script" path="res://scripts/player.gd" id="1_p"]
+[node name="Player" type="CharacterBody2D"]
+script = ExtResource("1_p")
+"#,
+    );
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "scenemap_inspect",
+            "arguments": {
+                "path": dir.path().to_string_lossy().to_string(),
+                "target": "scripts/player.gd"
+            }
+        }
+    });
+    let input = format!("{}\n", serde_json::to_string(&req).unwrap());
+    let responses = run_mcp_session(&input);
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["id"], 10);
+    assert_eq!(responses[0]["result"]["isError"], false);
+
+    let text = responses[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_no_host_path_leak(text, &dir);
+    assert!(text.contains("target: res://scripts/player.gd | kind: Script"));
+    assert!(text.contains("## Incoming (Reverse Dependencies)"));
+    assert!(text.contains("[ScriptAttachment] res://scenes/player.tscn::Player"));
+}
+
+#[test]
+fn test_32_mcp_stateless_call_without_prior_initialize() {
+    let dir = TempDir::new("mcp_stateless");
+    dir.write_project_godot("config_version=5\n");
+    dir.write_file(
+        "scenes/main.tscn",
+        "[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\n",
+    );
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "stateless-1",
+        "method": "tools/call",
+        "params": {
+            "name": "scenemap_map",
+            "arguments": {
+                "path": dir.path().to_string_lossy().to_string(),
+                "include_stats": false
+            }
+        }
+    });
+    let input = format!("{}\n", serde_json::to_string(&req).unwrap());
+    let responses = run_mcp_session(&input);
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["id"], "stateless-1");
+    assert_eq!(responses[0]["result"]["isError"], false);
+    let text = responses[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("res://scenes/main.tscn"));
+    assert!(!text.contains("Raw indexed files:"));
+}
+
+#[test]
+fn test_33_mcp_error_handling_and_strict_ndjson_framing() {
+    let dir = TempDir::new("mcp_errors");
+    dir.write_project_godot("config_version=5\n");
+    dir.write_file("scripts/only.gd", "extends Node\n");
+
+    let missing_target_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "scenemap_inspect",
+            "arguments": {
+                "path": dir.path().to_string_lossy().to_string(),
+                "target": "scripts/does_not_exist.gd"
+            }
+        }
+    });
+
+    let input = format!(
+        "\n   \n{{not valid json\n\
+         {{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}}\n\
+         {{\"jsonrpc\":\"1.0\",\"method\":\"ping\"}}\n\
+         {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"unknown/method\"}}\n\
+         {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{}}}}\n\
+         {{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"nonexistent_tool\"}}}}\n\
+         {}\n",
+        serde_json::to_string(&missing_target_req).unwrap()
+    );
+
+    let mut out_buf: Vec<u8> = Vec::new();
+    serve_stdio(std::io::Cursor::new(input.as_bytes()), &mut out_buf).expect("serve_stdio ok");
+    let raw = String::from_utf8(out_buf).expect("valid utf-8");
+
+    // Every non-empty line must be a single valid JSON-RPC object (strict NDJSON framing).
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), 6, "raw output:\n{raw}");
+    let responses: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str(l).expect("valid single-line JSON"))
+        .collect();
+
+    // 1. Parse error -32700 with id: null
+    assert_eq!(responses[0]["id"], serde_json::Value::Null);
+    assert_eq!(responses[0]["error"]["code"], -32700);
+
+    // 2. Invalid Request -32600 (with id: 1); invalid notification without id was ignored
+    assert_eq!(responses[1]["id"], 1);
+    assert_eq!(responses[1]["error"]["code"], -32600);
+
+    // 3. Unknown method -32601
+    assert_eq!(responses[2]["id"], 2);
+    assert_eq!(responses[2]["error"]["code"], -32601);
+
+    // 4. tools/call missing name -32602
+    assert_eq!(responses[3]["id"], 3);
+    assert_eq!(responses[3]["error"]["code"], -32602);
+
+    // 5. tools/call unknown tool -32602
+    assert_eq!(responses[4]["id"], 4);
+    assert_eq!(responses[4]["error"]["code"], -32602);
+
+    // 6. Domain error (missing inspect target) -> JSON-RPC result with isError: true
+    assert_eq!(responses[5]["id"], 5);
+    assert_eq!(responses[5]["result"]["isError"], true);
+    let err_text = responses[5]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(err_text.starts_with("Error: "), "unexpected: {err_text}");
+    assert!(err_text.contains("not found"));
+}
+
+#[test]
+fn test_34_cli_mcp_print_config_all_clients() {
+    let cases = [
+        ("claude", "claude mcp add scenemap -- scenemap mcp"),
+        ("codex", "[mcp_servers.scenemap]"),
+        ("cursor", ".cursor/mcp.json"),
+        ("agy", "mcp_config.json"),
+        ("opencode", "https://opencode.ai/config.json"),
+        ("generic", "\"mcpServers\""),
+    ];
+
+    for (client, expected_snippet) in cases {
+        let (code, stdout, stderr) = run_cli_os(["scenemap", "mcp", "--print-config", client])
+            .expect("run mcp print-config");
+        assert_eq!(code, 0, "client {client} failed");
+        assert!(
+            stderr.is_empty(),
+            "client {client} wrote to stderr: {stderr}"
+        );
+        assert!(
+            stdout.contains(expected_snippet),
+            "client {client} output missing '{expected_snippet}':\n{stdout}"
+        );
+        assert!(
+            stdout.contains("scenemap"),
+            "client {client} output missing 'scenemap':\n{stdout}"
+        );
+    }
 }

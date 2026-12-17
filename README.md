@@ -19,11 +19,154 @@ Fast, deterministic, offline-first Rust CLI that indexes game projects into ultr
 | **Roblox / Luau** | v0.2.0+ | Planned | Core `EngineAdapter` trait & registry ready |
 | **Minecraft Bedrock** | v0.2.0+ | Planned | Core `EngineAdapter` trait & registry ready |
 
+## MCP Server (Universal AI Coding Agents)
+
+Scenemap includes a built-in, zero-dependency **Model Context Protocol (MCP)** server over `stdio` (`scenemap mcp`). Any MCP-compatible AI coding agent can map your game architecture, inspect incoming/outgoing dependencies before editing a file, and run static reference checks after edits—offline and in milliseconds.
+
+### For AI Agents: Quick Install & Register
+
+If a user gives you this repository URL and asks you to install Scenemap MCP:
+
+1. **Install the `scenemap` binary**:
+   - **Linux / macOS / Android Termux**:
+     ```sh
+     curl -fsSL https://raw.githubusercontent.com/Pedrinfnf/scenemap/main/install.sh | sh
+     ```
+   - **Windows (PowerShell)**:
+     ```powershell
+     irm https://raw.githubusercontent.com/Pedrinfnf/scenemap/main/install.ps1 | iex
+     ```
+   - **From source (any platform with Rust 1.80+)**:
+     ```sh
+     cargo install --git https://github.com/Pedrinfnf/scenemap --locked
+     ```
+2. **Register the MCP server**:
+   - Server command: `scenemap mcp` (transport: `stdio`, JSON-RPC 2.0 NDJSON).
+   - Or print a ready-to-paste client config directly from the CLI:
+     ```sh
+     scenemap mcp --print-config <claude|codex|cursor|agy|opencode|generic>
+     ```
+
+### Client Configuration Snippets
+
+**Claude Code:**
+
+```bash
+claude mcp add scenemap -- scenemap mcp
+```
+
+Or in project `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "scenemap": {
+      "command": "scenemap",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Codex CLI:**
+
+```bash
+codex mcp add scenemap -- scenemap mcp
+```
+
+Or in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.scenemap]
+command = "scenemap"
+args = ["mcp"]
+```
+
+**Cursor** (`.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "scenemap": {
+      "command": "scenemap",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Antigravity (AGY)** (`mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "scenemap": {
+      "command": "scenemap",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**OpenCode** (`opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "scenemap": {
+      "type": "local",
+      "command": ["scenemap", "mcp"],
+      "enabled": true
+    }
+  }
+}
+```
+
+**Windsurf / Cline / VS Code** (standard `mcpServers` JSON):
+
+```json
+{
+  "mcpServers": {
+    "scenemap": {
+      "command": "scenemap",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### MCP Tools
+
+All three tools are strictly offline, deterministic, and advertise `readOnlyHint: true` (`destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`).
+
+| Tool | Arguments | Purpose |
+| --- | --- | --- |
+| `scenemap_map` | `path?` (default `"."`), `format?` (`"compact"\|"json"`, default `"compact"`), `include_stats?` (default `true`) | Generates the full architecture and dependency map (scenes, node hierarchies, signal wiring, autoloads, scripts, resources, and optional token-reduction stats). |
+| `scenemap_check` | `path?` (default `"."`), `format?` (`"text"\|"json"`, default `"text"`) | Runs offline static validation and returns sorted diagnostics (`BrokenReference`, `InvalidPath`, `PathEscapesRoot`, `InvalidResourceId`, `OrphanedScript`, `ParseWarning`). |
+| `scenemap_inspect` | `path?` (default `"."`), `target` (**required**) | Inspects a single scene, script, resource, autoload, or scene node—showing metadata, scene nodes/signals, outgoing dependencies, **incoming reverse dependencies**, and target-scoped diagnostics. `target` automatically normalizes relative paths (e.g. `player/player.gd` or `./scripts/main.gd` -> `res://player/player.gd`) and also accepts `res://...`, `autoload::Name`, or bare autoload names. |
+
 ## Installation
 
-Requires Rust **1.80** or newer (`cargo`).
+### Prebuilt binaries (recommended)
+
+**Linux, macOS, and Android Termux:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Pedrinfnf/scenemap/main/install.sh | sh
+```
+
+*(On Android Termux, `install.sh` automatically detects Bionic libc and builds natively via `cargo install --git https://github.com/Pedrinfnf/scenemap --locked`.)*
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Pedrinfnf/scenemap/main/install.ps1 | iex
+```
 
 ### Build from source
+
+Requires Rust **1.80** or newer (`cargo`).
 
 ```bash
 cargo build --release
@@ -92,6 +235,26 @@ scenemap check ./my-godot-game
 
 # Fail CI on any warning or error, with machine-readable JSON output
 scenemap check ./my-godot-game --strict --format json
+```
+
+### `scenemap mcp [--print-config <CLIENT>]`
+
+Starts the built-in MCP server over `stdio` (JSON-RPC 2.0 NDJSON), or prints a ready-to-use client configuration snippet and exits.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--print-config <claude\|codex\|cursor\|agy\|opencode\|generic>` | off | Print the MCP registration command / config snippet for the specified AI client to `stdout` and exit. |
+
+**Examples:**
+
+```bash
+# Run the MCP server on stdio (invoked by AI clients)
+scenemap mcp
+
+# Print MCP configuration for Claude Code, OpenCode, or Antigravity
+scenemap mcp --print-config claude
+scenemap mcp --print-config opencode
+scenemap mcp --print-config agy
 ```
 
 ## Sample Output
