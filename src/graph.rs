@@ -51,8 +51,9 @@ impl ProjectGraph {
         }
         self.nodes = deduped_nodes;
 
-        self.edges
-            .sort_by(|a, b| (&a.from, &a.to, a.kind, &a.detail).cmp(&(&b.from, &b.to, b.kind, &b.detail)));
+        self.edges.sort_by(|a, b| {
+            (&a.from, &a.to, a.kind, &a.detail).cmp(&(&b.from, &b.to, b.kind, &b.detail))
+        });
         self.edges.dedup();
 
         self.diagnostics.sort_by(|a, b| {
