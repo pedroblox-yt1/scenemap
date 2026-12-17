@@ -2429,10 +2429,11 @@ script = ExtResource("1_bad")
             }
         }),
     ];
-    let input: String = reqs
-        .iter()
-        .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
-        .collect();
+    let mut input = String::new();
+    for r in &reqs {
+        input.push_str(&serde_json::to_string(r).unwrap());
+        input.push('\n');
+    }
 
     let responses = run_mcp_session(&input);
     assert_eq!(responses.len(), 4);
