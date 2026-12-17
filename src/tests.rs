@@ -2063,3 +2063,87 @@ fn test_25_malformed_section_reset_and_single_quoted_header_ext_resource() {
     assert!(diagnostics_by_code(&graph, DiagnosticCode::BrokenReference).is_empty());
     assert!(diagnostics_by_code(&graph, DiagnosticCode::InvalidResourceId).is_empty());
 }
+
+#[test]
+fn test_26_instanced_editable_children_and_inherited_scenes() {
+    let dir = TempDir::new("instanced_editable_children");
+    dir.write_project_godot("config_version=5\n");
+    dir.write_bytes("models/robot.glb", b"glTF");
+    dir.write_file(
+        "gui/pause_menu.tscn",
+        concat!(
+            "[gd_scene format=3]\n",
+            "[node name=\"PauseMenu\" type=\"Control\"]\n",
+            "[node name=\"ColorRect\" type=\"ColorRect\" parent=\".\"]\n",
+            "[node name=\"VBoxContainer\" type=\"VBoxContainer\" parent=\"ColorRect\"]\n",
+        ),
+    );
+    // Case A: Editable children & added descendants under an instanced child node.
+    dir.write_file(
+        "player/player.tscn",
+        concat!(
+            "[gd_scene load_steps=2 format=3]\n",
+            "[ext_resource type=\"PackedScene\" path=\"res://models/robot.glb\" id=\"1_glb\"]\n",
+            "[node name=\"Player\" type=\"CharacterBody3D\"]\n",
+            "[node name=\"Model\" parent=\".\" instance=ExtResource(\"1_glb\")]\n",
+            "[node name=\"Skeleton3D\" parent=\"Model/Skeleton\" index=\"0\"]\n",
+            "[node name=\"CoinCount\" type=\"Label3D\" parent=\"Model/Skeleton\" index=\"1\"]\n",
+            "[node name=\"Parallax\" type=\"Label3D\" parent=\"Model/Skeleton/CoinCount\"]\n",
+            "[node name=\"BadEscape\" type=\"Node\" parent=\"Model/../Bad\"]\n",
+        ),
+    );
+    // Case B: Inherited scene (root has instance=...) with child added under inherited path + signal.
+    dir.write_file(
+        "gui/pause_menu_singleplayer.tscn",
+        concat!(
+            "[gd_scene format=3]\n",
+            "[ext_resource type=\"PackedScene\" path=\"res://gui/pause_menu.tscn\" id=\"1_base\"]\n",
+            "[node name=\"PauseMenu\" instance=ExtResource(\"1_base\")]\n",
+            "[node name=\"SplitscreenButton\" type=\"Button\" parent=\"ColorRect/VBoxContainer\" index=\"3\"]\n",
+            "[connection signal=\"pressed\" from=\"ColorRect/VBoxContainer/SplitscreenButton\" to=\".\" method=\"_on_splitscreen_pressed\"]\n",
+        ),
+    );
+
+    let graph = index_godot(dir.path());
+    assert!(graph.complete);
+
+    // Editable children under instanced Model resolve cleanly.
+    assert!(find_node(
+        &graph,
+        "res://player/player.tscn::Player/Model/Skeleton/Skeleton3D",
+        NodeKind::SceneNode,
+    )
+    .is_some());
+    assert!(find_node(
+        &graph,
+        "res://player/player.tscn::Player/Model/Skeleton/CoinCount/Parallax",
+        NodeKind::SceneNode,
+    )
+    .is_some());
+
+    // Invalid relative segment under instanced node STILL emits ParseWarning.
+    let warnings = diagnostics_by_code(&graph, DiagnosticCode::ParseWarning);
+    assert_eq!(
+        warnings.len(),
+        1,
+        "only the invalid relative segment parent='Model/../Bad' should warn: {:?}",
+        warnings
+    );
+    assert_eq!(warnings[0].file, "res://player/player.tscn");
+    assert_eq!(warnings[0].line, Some(8));
+
+    // Inherited scene child and its signal connection resolve cleanly with zero warnings.
+    assert!(find_node(
+        &graph,
+        "res://gui/pause_menu_singleplayer.tscn::PauseMenu/ColorRect/VBoxContainer/SplitscreenButton",
+        NodeKind::SceneNode,
+    )
+    .is_some());
+    assert!(has_edge(
+        &graph,
+        "res://gui/pause_menu_singleplayer.tscn::PauseMenu/ColorRect/VBoxContainer/SplitscreenButton",
+        "res://gui/pause_menu_singleplayer.tscn::PauseMenu",
+        EdgeKind::SignalConnection,
+        Some("signal=pressed;method=_on_splitscreen_pressed"),
+    ));
+}

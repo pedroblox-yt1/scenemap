@@ -1667,19 +1667,47 @@ fn validate_node_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
-fn resolve_scene_node_endpoint<'a>(
+fn is_under_instanced_node(rel_path: &str, instanced_node_paths: &HashSet<String>) -> bool {
+    if instanced_node_paths.is_empty() {
+        return false;
+    }
+    if instanced_node_paths.contains("") {
+        return true;
+    }
+    if instanced_node_paths.contains(rel_path) {
+        return true;
+    }
+    let mut prefix = rel_path;
+    while let Some((parent, _)) = prefix.rsplit_once('/') {
+        if instanced_node_paths.contains(parent) {
+            return true;
+        }
+        prefix = parent;
+    }
+    false
+}
+
+fn resolve_scene_node_endpoint(
+    file_res_id: &str,
     endpoint: &str,
     root_name: Option<&str>,
-    node_paths: &'a HashMap<String, String>,
-) -> Option<&'a str> {
-    root_name?;
+    node_paths: &HashMap<String, String>,
+    instanced_node_paths: &HashSet<String>,
+) -> Option<String> {
+    let root = root_name?;
     if endpoint == "." {
-        return node_paths.get("").map(String::as_str);
+        return node_paths.get("").cloned();
     }
     if !validate_node_rel_path(endpoint) {
         return None;
     }
-    node_paths.get(endpoint).map(String::as_str)
+    if let Some(existing) = node_paths.get(endpoint) {
+        return Some(existing.clone());
+    }
+    if is_under_instanced_node(endpoint, instanced_node_paths) {
+        return Some(format!("{file_res_id}::{root}/{endpoint}"));
+    }
+    None
 }
 
 fn parse_godot_resource_file(
@@ -1703,6 +1731,7 @@ fn parse_godot_resource_file(
     let mut ext_resources: HashMap<String, ExtResState> = HashMap::new();
     let mut root_name: Option<String> = None;
     let mut node_paths: HashMap<String, String> = HashMap::new();
+    let mut instanced_node_paths: HashSet<String> = HashSet::new();
     let mut pending_connections: Vec<PendingConnection> = Vec::new();
     let mut active_section = ActiveSection::None;
 
@@ -1803,7 +1832,7 @@ fn parse_godot_resource_file(
                         }
                     };
 
-                    let node_id = match parent_attr.as_deref() {
+                    let (node_rel_path, node_id) = match parent_attr.as_deref() {
                         None => {
                             if root_name.is_some() {
                                 ctx.emit_parse_warning(
@@ -1817,7 +1846,7 @@ fn parse_godot_resource_file(
                             let id = format!("{file_res_id}::{name}");
                             root_name = Some(name.clone());
                             node_paths.insert(String::new(), id.clone());
-                            id
+                            (String::new(), id)
                         }
                         Some(".") => {
                             let Some(ref root) = root_name else {
@@ -1840,7 +1869,7 @@ fn parse_godot_resource_file(
                             }
                             let id = format!("{file_res_id}::{root}/{name}");
                             node_paths.insert(name.clone(), id.clone());
-                            id
+                            (name.clone(), id)
                         }
                         Some(parent_rel) => {
                             let Some(ref root) = root_name else {
@@ -1854,9 +1883,9 @@ fn parse_godot_resource_file(
                                 active_section = ActiveSection::SkippedNode;
                                 continue;
                             };
-                            if !validate_node_rel_path(parent_rel)
-                                || !node_paths.contains_key(parent_rel)
-                            {
+                            let parent_exists = node_paths.contains_key(parent_rel)
+                                || is_under_instanced_node(parent_rel, &instanced_node_paths);
+                            if !validate_node_rel_path(parent_rel) || !parent_exists {
                                 ctx.emit_parse_warning(
                                     file_res_id,
                                     Some(start_line),
@@ -1878,8 +1907,8 @@ fn parse_godot_resource_file(
                                 continue;
                             }
                             let id = format!("{file_res_id}::{root}/{child_rel}");
-                            node_paths.insert(child_rel, id.clone());
-                            id
+                            node_paths.insert(child_rel.clone(), id.clone());
+                            (child_rel, id)
                         }
                     };
 
@@ -1905,28 +1934,31 @@ fn parse_godot_resource_file(
                         match inst_attr {
                             HeaderAttrValue::Expr(expr) if is_single_ext_resource_value(expr) => {
                                 match extract_ext_resource_id(expr) {
-                                    Some(ext_id) => match ext_resources.get(&ext_id) {
-                                        Some(ExtResState::Valid(target_res)) => {
-                                            ctx.graph.edges.push(Edge {
-                                                from: node_id.clone(),
-                                                to: target_res.clone(),
-                                                kind: EdgeKind::Instantiates,
-                                                detail: None,
-                                            });
+                                    Some(ext_id) => {
+                                        instanced_node_paths.insert(node_rel_path);
+                                        match ext_resources.get(&ext_id) {
+                                            Some(ExtResState::Valid(target_res)) => {
+                                                ctx.graph.edges.push(Edge {
+                                                    from: node_id.clone(),
+                                                    to: target_res.clone(),
+                                                    kind: EdgeKind::Instantiates,
+                                                    detail: None,
+                                                });
+                                            }
+                                            Some(ExtResState::Unresolved) => {}
+                                            None => {
+                                                ctx.graph.diagnostics.push(Diagnostic {
+                                                    severity: Severity::Error,
+                                                    code: DiagnosticCode::InvalidResourceId,
+                                                    file: file_res_id.to_string(),
+                                                    line: Some(start_line),
+                                                    message: format!(
+                                                        "Unknown ExtResource id '{ext_id}' in node instance"
+                                                    ),
+                                                });
+                                            }
                                         }
-                                        Some(ExtResState::Unresolved) => {}
-                                        None => {
-                                            ctx.graph.diagnostics.push(Diagnostic {
-                                                severity: Severity::Error,
-                                                code: DiagnosticCode::InvalidResourceId,
-                                                file: file_res_id.to_string(),
-                                                line: Some(start_line),
-                                                message: format!(
-                                                    "Unknown ExtResource id '{ext_id}' in node instance"
-                                                ),
-                                            });
-                                        }
-                                    },
+                                    }
                                     None => {
                                         ctx.emit_parse_warning(
                                             file_res_id,
@@ -2096,13 +2128,25 @@ fn parse_godot_resource_file(
 
     // Resolve all [connection] entries after all [node] entries have been indexed.
     for conn in pending_connections {
-        let from_id = resolve_scene_node_endpoint(&conn.from, root_name.as_deref(), &node_paths);
-        let to_id = resolve_scene_node_endpoint(&conn.to, root_name.as_deref(), &node_paths);
+        let from_id = resolve_scene_node_endpoint(
+            file_res_id,
+            &conn.from,
+            root_name.as_deref(),
+            &node_paths,
+            &instanced_node_paths,
+        );
+        let to_id = resolve_scene_node_endpoint(
+            file_res_id,
+            &conn.to,
+            root_name.as_deref(),
+            &node_paths,
+            &instanced_node_paths,
+        );
         match (from_id, to_id) {
             (Some(from_node), Some(to_node)) => {
                 ctx.graph.edges.push(Edge {
-                    from: from_node.to_string(),
-                    to: to_node.to_string(),
+                    from: from_node,
+                    to: to_node,
                     kind: EdgeKind::SignalConnection,
                     detail: Some(format!("signal={};method={}", conn.signal, conn.method)),
                 });
