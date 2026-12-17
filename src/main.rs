@@ -154,3 +154,6 @@ fn main() -> ExitCode {
     let _ = stderr.flush();
     exit_code
 }
+
+#[cfg(test)]
+mod tests;

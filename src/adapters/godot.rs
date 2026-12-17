@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix, PrefixComponent};
 use std::sync::OnceLock;
 use walkdir::WalkDir;
 
@@ -660,6 +660,7 @@ impl PathResolver {
                             }
                         };
 
+                        let verbatim_root = root_is_verbatim(&self.canonical_root);
                         let mut has_root_or_prefix = false;
                         let mut new_base = PathBuf::new();
                         let mut target_steps: Vec<PathStep> = Vec::new();
@@ -667,7 +668,7 @@ impl PathResolver {
                             match comp {
                                 Component::Prefix(prefix) => {
                                     has_root_or_prefix = true;
-                                    new_base.push(prefix.as_os_str());
+                                    new_base.push(normalize_prefix_for_root(prefix, verbatim_root));
                                 }
                                 Component::RootDir => {
                                     has_root_or_prefix = true;
@@ -716,13 +717,45 @@ impl PathResolver {
             }
         }
 
-        if !current.starts_with(&self.canonical_root) {
+        let final_path = fs::canonicalize(&current).unwrap_or(current);
+        if !final_path.starts_with(&self.canonical_root) {
             return PathResolution::EscapesRoot {
                 message: format!("Resource path '{normalized_res}' resolves outside project root"),
             };
         }
 
         PathResolution::Valid { normalized_res }
+    }
+}
+
+fn root_is_verbatim(root: &Path) -> bool {
+    matches!(
+        root.components().next(),
+        Some(Component::Prefix(p))
+            if matches!(
+                p.kind(),
+                Prefix::Verbatim(_) | Prefix::VerbatimUNC(_, _) | Prefix::VerbatimDisk(_)
+            )
+    )
+}
+
+fn normalize_prefix_for_root(prefix: PrefixComponent<'_>, verbatim_root: bool) -> OsString {
+    if !verbatim_root {
+        return prefix.as_os_str().to_os_string();
+    }
+    match prefix.kind() {
+        Prefix::Disk(drive) => {
+            let upper = char::from(drive.to_ascii_uppercase());
+            OsString::from(format!(r"\\?\{upper}:"))
+        }
+        Prefix::UNC(server, share) => {
+            let mut s = OsString::from(r"\\?\UNC\");
+            s.push(server);
+            s.push(r"\");
+            s.push(share);
+            s
+        }
+        _ => prefix.as_os_str().to_os_string(),
     }
 }
 
@@ -845,6 +878,7 @@ fn parse_project_godot(text: &str, ctx: &mut IndexContext) {
             if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                 let sec = inner.trim();
                 if sec.is_empty() || sec.contains('[') || sec.contains(']') {
+                    current_section = None;
                     ctx.emit_parse_warning(
                         FILE_ID,
                         Some(line_no),
@@ -854,6 +888,7 @@ fn parse_project_godot(text: &str, ctx: &mut IndexContext) {
                     current_section = Some(sec.to_string());
                 }
             } else {
+                current_section = None;
                 ctx.emit_parse_warning(
                     FILE_ID,
                     Some(line_no),
@@ -1169,23 +1204,23 @@ impl<'a> ResourceScanner<'a> {
         let inner_start = self.pos;
 
         let mut bracket_depth: usize = 1;
-        let mut in_string = false;
+        let mut quote: Option<char> = None;
         let mut escaped = false;
 
         while !self.is_eof() {
             let ch_pos = self.pos;
             let ch = self.advance_char()?;
-            if in_string {
+            if let Some(q) = quote {
                 if escaped {
                     escaped = false;
                 } else if ch == '\\' {
                     escaped = true;
-                } else if ch == '"' {
-                    in_string = false;
+                } else if ch == q {
+                    quote = None;
                 }
             } else {
                 match ch {
-                    '"' => in_string = true,
+                    '"' | '\'' => quote = Some(ch),
                     '[' => bracket_depth += 1,
                     ']' => {
                         bracket_depth -= 1;
@@ -1541,7 +1576,7 @@ fn parse_section_header_contents(
         } else {
             // Balanced expression value until top-level whitespace.
             let val_start = pos;
-            let mut in_string = false;
+            let mut quote: Option<char> = None;
             let mut escaped = false;
             let mut paren: usize = 0;
             let mut bracket: usize = 0;
@@ -1552,14 +1587,14 @@ fn parse_section_header_contents(
                     Some(c) => c,
                     None => break,
                 };
-                if in_string {
+                if let Some(q) = quote {
                     pos += ch.len_utf8();
                     if escaped {
                         escaped = false;
                     } else if ch == '\\' {
                         escaped = true;
-                    } else if ch == '"' {
-                        in_string = false;
+                    } else if ch == q {
+                        quote = None;
                     }
                 } else {
                     if ch.is_ascii_whitespace() && paren == 0 && bracket == 0 && brace == 0 {
@@ -1567,7 +1602,7 @@ fn parse_section_header_contents(
                     }
                     pos += ch.len_utf8();
                     match ch {
-                        '"' => in_string = true,
+                        '"' | '\'' => quote = Some(ch),
                         '(' => paren += 1,
                         ')' => paren = paren.saturating_sub(1),
                         '[' => bracket += 1,
@@ -1579,7 +1614,7 @@ fn parse_section_header_contents(
                 }
             }
 
-            if in_string || paren > 0 || bracket > 0 || brace > 0 {
+            if quote.is_some() || paren > 0 || bracket > 0 || brace > 0 {
                 return Err(format!(
                     "Unterminated expression for header attribute '{key}'"
                 ));
