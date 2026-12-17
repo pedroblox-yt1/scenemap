@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="Pedrinfnf/scenemap"
+REPO="pedroblox-yt1/scenemap"
 INSTALL_DIR="${SCENEMAP_INSTALL_DIR:-$HOME/.local/bin}"
 
 info() {

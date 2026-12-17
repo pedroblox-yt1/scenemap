@@ -1,6 +1,6 @@
 # Scenemap
 
-[![CI](https://github.com/Pedrinfnf/scenemap/actions/workflows/ci.yml/badge.svg)](https://github.com/Pedrinfnf/scenemap/actions/workflows/ci.yml)
+[![CI](https://github.com/pedroblox-yt1/scenemap/actions/workflows/ci.yml/badge.svg)](https://github.com/pedroblox-yt1/scenemap/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![MSRV: 1.80](https://img.shields.io/badge/MSRV-1.80-orange.svg)](Cargo.toml)
 
@@ -30,15 +30,15 @@ If a user gives you this repository URL and asks you to install Scenemap MCP:
 1. **Install the `scenemap` binary**:
    - **Linux / macOS / Android Termux**:
      ```sh
-     curl -fsSL https://raw.githubusercontent.com/Pedrinfnf/scenemap/main/install.sh | sh
+     curl -fsSL https://raw.githubusercontent.com/pedroblox-yt1/scenemap/main/install.sh | sh
      ```
    - **Windows (PowerShell)**:
      ```powershell
-     irm https://raw.githubusercontent.com/Pedrinfnf/scenemap/main/install.ps1 | iex
+     irm https://raw.githubusercontent.com/pedroblox-yt1/scenemap/main/install.ps1 | iex
      ```
    - **From source (any platform with Rust 1.80+)**:
      ```sh
-     cargo install --git https://github.com/Pedrinfnf/scenemap --locked
+     cargo install --git https://github.com/pedroblox-yt1/scenemap --locked
      ```
 2. **Register the MCP server**:
    - Server command: `scenemap mcp` (transport: `stdio`, JSON-RPC 2.0 NDJSON).
@@ -153,15 +153,15 @@ All three tools are strictly offline, deterministic, and advertise `readOnlyHint
 **Linux, macOS, and Android Termux:**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Pedrinfnf/scenemap/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/pedroblox-yt1/scenemap/main/install.sh | sh
 ```
 
-*(On Android Termux, `install.sh` automatically detects Bionic libc and builds natively via `cargo install --git https://github.com/Pedrinfnf/scenemap --locked`.)*
+*(On Android Termux, `install.sh` automatically detects Bionic libc and builds natively via `cargo install --git https://github.com/pedroblox-yt1/scenemap --locked`.)*
 
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/Pedrinfnf/scenemap/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/pedroblox-yt1/scenemap/main/install.ps1 | iex
 ```
 
 ### Build from source

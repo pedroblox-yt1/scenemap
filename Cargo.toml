@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.80"
 description = "Fast, deterministic, offline-first CLI that indexes game projects into AI-optimized dependency maps and detects broken references."
 license = "MIT"
-repository = "https://github.com/Pedrinfnf/scenemap"
+repository = "https://github.com/pedroblox-yt1/scenemap"
 keywords = ["godot", "gamedev", "cli", "ai", "dependency-graph"]
 categories = ["command-line-utilities", "development-tools", "game-development"]
 

@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$Repo = "Pedrinfnf/scenemap"
+$Repo = "pedroblox-yt1/scenemap"
 $Target = "x86_64-pc-windows-msvc"
 $InstallDir = if ($env:SCENEMAP_INSTALL_DIR) {
     $env:SCENEMAP_INSTALL_DIR
